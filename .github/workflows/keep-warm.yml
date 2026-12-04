@@ -1,0 +1,79 @@
+name: Keep Supabase awake
+
+# Supabase pauses a free project after about a week unused, and a paused project
+# stops resolving in DNS entirely — the app then can't reach its data at all.
+# This touches the database often enough that it never idles out.
+#
+# It also doubles as a smoke alarm: if the request fails, the run fails and
+# GitHub emails you, so you hear about a dead backend within a day instead of
+# finding out weeks later.
+
+on:
+  schedule:
+    # Daily at 03:17 UTC. Scheduled runs can be skipped when GitHub is busy,
+    # so this runs far more often than the ~7-day pause window needs.
+    - cron: '17 3 * * *'
+  workflow_dispatch:        # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write           # for the weekly heartbeat commit below
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Supabase details from config.js
+        id: cfg
+        run: |
+          URL=$(grep -m1 '  SUPABASE_URL:' config.js | sed 's/.*"\(https[^"]*\)".*/\1/')
+          KEY=$(grep -m1 '  SUPABASE_ANON:' config.js | sed 's/.*"\(ey[^"]*\)".*/\1/')
+          TABLE=$(grep -m1 '  TABLE:' config.js | sed 's/.*"\([^"]*\)".*/\1/')
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::Could not parse SUPABASE_URL / SUPABASE_ANON out of config.js"
+            exit 1
+          fi
+          echo "url=$URL"   >> "$GITHUB_OUTPUT"
+          echo "table=$TABLE" >> "$GITHUB_OUTPUT"
+          echo "key=$KEY"   >> "$GITHUB_OUTPUT"
+          echo "Project: $URL  table: $TABLE"
+
+      - name: Ping the database
+        env:
+          URL: ${{ steps.cfg.outputs.url }}
+          KEY: ${{ steps.cfg.outputs.key }}
+          TABLE: ${{ steps.cfg.outputs.table }}
+        run: |
+          # Read-only: asks for one row's timestamp and nothing else.
+          for attempt in 1 2 3; do
+            CODE=$(curl -s -o /tmp/out.json -w '%{http_code}' --max-time 30 \
+              "$URL/rest/v1/$TABLE?select=updated_at&limit=1" \
+              -H "apikey: $KEY" -H "Authorization: Bearer $KEY") || true
+            CODE=${CODE:-000}
+            echo "attempt $attempt -> HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              echo "Awake. Latest row: $(cat /tmp/out.json)"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::Supabase did not answer (last HTTP $CODE). The project is probably paused — restore it at https://supabase.com/dashboard, then export a backup from each device before opening the app."
+          exit 1
+
+      - name: Weekly heartbeat commit
+        # GitHub disables scheduled workflows after 60 days with no repository
+        # activity. Workflow runs don't count as activity; a commit does. This
+        # writes the ISO week, so the file only changes once a week and the
+        # 60-day clock never runs out.
+        run: |
+          date -u +'Supabase keep-warm last confirmed in week %G-W%V' > .keep-warm
+          if git diff --quiet -- .keep-warm; then
+            echo "Heartbeat already current for this week; nothing to commit."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keep-warm
+          git commit -m "Keep-warm heartbeat [skip ci]"
+          git push
